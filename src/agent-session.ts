@@ -128,6 +128,8 @@ async function summarizeMessages(
   const result = await generateText({
     model: getModelInstance(modelConfig),
     prompt: summaryPrompt,
+    temperature: modelConfig.temperature,
+    providerOptions: modelConfig.providerOptions,
   });
 
   return result.text;
@@ -165,6 +167,8 @@ async function runTurn(
       system: sessionConfig.systemPrompt || DEFAULT_SYSTEM_PROMPT,
       messages: state.messages,
       tools: allTools,
+      temperature: modelConfig.temperature,
+      providerOptions: modelConfig.providerOptions,
     });
 
     if (sessionConfig.llmTimeout) {

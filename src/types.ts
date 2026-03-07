@@ -1,6 +1,7 @@
 // Core types for the agentic loop library
 
 import type { Tool } from "ai";
+import type { JSONObject } from "@ai-sdk/provider";
 import type {
   UserContent,
   AssistantContent,
@@ -34,6 +35,14 @@ export interface ModelConfig {
   apiKey?: string;
   /** Base URL for Ollama */
   baseURL?: string;
+  /** Sampling temperature (0-2 for OpenAI, 0-1 for Anthropic/Ollama) */
+  temperature?: number;
+  /**
+   * Provider-specific options passed directly to the AI SDK's generateText `providerOptions`.
+   * Keyed by provider name, e.g. `{ openai: { reasoningEffort: "high" } }` or
+   * `{ anthropic: { thinking: { type: "enabled", budgetTokens: 10000 } } }`.
+   */
+  providerOptions?: Record<string, JSONObject>;
 }
 
 /**

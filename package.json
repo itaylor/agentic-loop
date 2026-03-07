@@ -1,6 +1,6 @@
 {
   "name": "@itaylor/agentic-loop",
-  "version": "0.2.2",
+  "version": "0.3.0",
   "description": "A lightweight library for running agentic loops with LLMs and tool calling",
   "type": "module",
   "main": "dist/index.js",
@@ -31,7 +31,7 @@
     "openai",
     "ollama"
   ],
-  "author": "itaylor",
+  "author": "ian.b.taylor@gmail.com",
   "license": "MIT",
   "dependencies": {
     "dotenv": "^17.2.3",

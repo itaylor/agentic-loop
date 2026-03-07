@@ -62,9 +62,20 @@ The session object is "thenable" - you can await it directly.
 {
   provider: "openai" | "anthropic" | "ollama";
   model: string;
-  apiKey?: string;      // Required for OpenAI/Anthropic
-  baseURL?: string;     // For Ollama (default: http://127.0.0.1:11434)
+  apiKey?: string;         // Required for OpenAI/Anthropic
+  baseURL?: string;        // For Ollama (default: http://127.0.0.1:11434)
+  temperature?: number;    // Sampling temperature
+  providerOptions?: Record<string, JSONObject>;  // Provider-specific options (passed directly to AI SDK)
 }
+```
+
+Examples of `providerOptions`:
+```typescript
+// OpenAI reasoning effort (o-series models)
+{ openai: { reasoningEffort: "high" } }
+
+// Anthropic extended thinking
+{ anthropic: { thinking: { type: "enabled", budgetTokens: 10000 } } }
 ```
 
 **AgentSessionConfig:**
