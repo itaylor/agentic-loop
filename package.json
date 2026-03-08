@@ -1,6 +1,6 @@
 {
   "name": "@itaylor/agentic-loop",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "description": "A lightweight library for running agentic loops with LLMs and tool calling",
   "type": "module",
   "main": "dist/index.js",
@@ -26,24 +26,20 @@
     "llm",
     "ai",
     "tool-calling",
-    "mcp",
-    "anthropic",
-    "openai",
-    "ollama"
+    "mcp"
   ],
   "author": "ian.b.taylor@gmail.com",
   "license": "MIT",
   "dependencies": {
-    "dotenv": "^17.2.3",
-    "zod": "^4.3.5",
-    "@ai-sdk/anthropic": "^3.0.36",
-    "@ai-sdk/openai": "^3.0.25",
+    "@ai-sdk/provider-utils": "^4.0.15",
     "ai": "^6.0.0",
-    "ai-sdk-ollama": "^3.0.0",
-    "@ai-sdk/provider-utils": "^4.0.15"
+    "zod": "^4.3.5"
   },
   "devDependencies": {
+    "@ai-sdk/anthropic": "^3.0.58",
+    "@ai-sdk/openai": "^3.0.41",
     "@types/node": "^22.10.2",
+    "ai-sdk-ollama": "^3.8.0",
     "tsx": "^4.21.0",
     "typescript": "^5.7.2"
   }

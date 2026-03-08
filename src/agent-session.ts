@@ -1,10 +1,8 @@
 // Agent session - core agentic loop implementation using functional approach
 
-import { openai } from "@ai-sdk/openai";
-import { anthropic } from "@ai-sdk/anthropic";
-import { ollama } from "ai-sdk-ollama";
-import { generateText } from "ai";
+import { generateText, wrapLanguageModel, defaultSettingsMiddleware } from "ai";
 import type { Tool } from "ai";
+import type { LanguageModelV3 } from "@ai-sdk/provider";
 import { z } from "zod";
 import { randomUUID } from "crypto";
 import {
@@ -22,40 +20,18 @@ import {
   ErrorInfo,
   SessionCompleteInfo,
   SessionSuspendInfo,
+  LanguageModelSettings,
 } from "./types.js";
 
-/**
- * Get the appropriate model instance based on provider configuration
- */
-function getModelInstance(config: ModelConfig) {
-  switch (config.provider) {
-    case "openai":
-      if (!config.apiKey) {
-        throw new Error(
-          "API key is required for OpenAI provider. Please provide it in ModelConfig.",
-        );
-      }
-      process.env.OPENAI_API_KEY = config.apiKey;
-      return openai(config.model);
-
-    case "anthropic":
-      if (!config.apiKey) {
-        throw new Error(
-          "API key is required for Anthropic provider. Please provide it in ModelConfig.",
-        );
-      }
-      process.env.ANTHROPIC_API_KEY = config.apiKey;
-      return anthropic(config.model);
-
-    case "ollama":
-      if (config.baseURL) {
-        process.env.OLLAMA_BASE_URL = config.baseURL;
-      }
-      return ollama(config.model);
-
-    default:
-      throw new Error(`Unknown provider: ${config.provider}`);
-  }
+function applySettings(
+  model: LanguageModelV3,
+  settings?: LanguageModelSettings,
+): LanguageModelV3 {
+  if (!settings) return model;
+  return wrapLanguageModel({
+    model,
+    middleware: defaultSettingsMiddleware({ settings }),
+  });
 }
 
 /**
@@ -125,11 +101,19 @@ async function summarizeMessages(
 
   const summaryPrompt = `Summarize the following conversation concisely, preserving all key decisions, facts, context, and important details. Focus on what was accomplished and what information is essential for continuing the conversation:\n\n${conversationText}`;
 
+  const summaryModel = modelConfig.summaryLanguageModel
+    ? applySettings(
+        modelConfig.summaryLanguageModel,
+        modelConfig.summaryLanguageModelSettings,
+      )
+    : applySettings(
+        modelConfig.languageModel,
+        modelConfig.languageModelSettings,
+      );
+
   const result = await generateText({
-    model: getModelInstance(modelConfig),
+    model: summaryModel,
     prompt: summaryPrompt,
-    temperature: modelConfig.temperature,
-    providerOptions: modelConfig.providerOptions,
   });
 
   return result.text;
@@ -163,12 +147,13 @@ async function runTurn(
   try {
     // Call LLM with timeout if specified
     const generatePromise = generateText({
-      model: getModelInstance(modelConfig),
+      model: applySettings(
+        modelConfig.languageModel,
+        modelConfig.languageModelSettings,
+      ),
       system: sessionConfig.systemPrompt || DEFAULT_SYSTEM_PROMPT,
       messages: state.messages,
       tools: allTools,
-      temperature: modelConfig.temperature,
-      providerOptions: modelConfig.providerOptions,
     });
 
     if (sessionConfig.llmTimeout) {
@@ -473,8 +458,6 @@ export function runAgentSession(
     logger.info(`Starting new session: ${sessionId}`);
   }
 
-  logger.info(`  Provider: ${modelConfig.provider}`);
-  logger.info(`  Model: ${modelConfig.model}`);
   logger.info(`  Max turns: ${maxTurns}`);
 
   // Initialize session state

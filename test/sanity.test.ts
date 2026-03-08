@@ -5,18 +5,16 @@ import { describe, it } from "node:test";
 import assert from "node:assert";
 import { runAgentSession } from "../src/agent-session.js";
 import type { ModelConfig } from "../src/types.js";
+import { createOpenAI } from "@ai-sdk/openai";
+import { ollama } from "ai-sdk-ollama";
 
 const TEST_MODEL_CONFIG: ModelConfig = process.env.OPENAI_API_KEY
   ? {
-      provider: "openai",
-      model: "gpt-4.1-nano",
-      apiKey: process.env.OPENAI_API_KEY,
+      languageModel: createOpenAI({ apiKey: process.env.OPENAI_API_KEY })(
+        "gpt-4.1-nano",
+      ),
     }
-  : {
-      provider: "ollama",
-      model: "gpt-oss:20b-128k",
-      baseURL: "http://127.0.0.1:11434",
-    };
+  : { languageModel: ollama("gpt-oss:20b-128k") };
 
 describe("Sanity Test", () => {
   it("should connect to Ollama and complete a simple task", async () => {

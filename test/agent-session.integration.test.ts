@@ -16,19 +16,21 @@ import type {
 } from "../src/types.js";
 import { z } from "zod";
 import { createTestFileLogger } from "./test-helpers.js";
+import { createOpenAI } from "@ai-sdk/openai";
+import { ollama } from "ai-sdk-ollama";
 
 // Test configuration - uses OpenAI in CI (when OPENAI_API_KEY is set), Ollama locally
 const TEST_MODEL_CONFIG: ModelConfig = process.env.OPENAI_API_KEY
   ? {
-      provider: "openai",
-      model: "gpt-5-nano",
-      apiKey: process.env.OPENAI_API_KEY,
-      providerOptions: { openai: { reasoningEffort: "minimal" } },
+      languageModel: createOpenAI({ apiKey: process.env.OPENAI_API_KEY })(
+        "gpt-4.1-nano",
+      ),
+      languageModelSettings: {
+        providerOptions: { openai: { reasoningEffort: "minimal" } },
+      },
     }
   : {
-      provider: "ollama",
-      model: "gpt-oss:20b-128k",
-      baseURL: "http://127.0.0.1:11434",
+      languageModel: ollama("gpt-oss:20b-128k"),
     };
 
 // Reduced limits for faster testing

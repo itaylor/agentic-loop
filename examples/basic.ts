@@ -1,6 +1,7 @@
 // Basic example of using @itaylor/agentic-loop
 
 import { runAgentSession, type Message } from "../src/index.js";
+import { ollama } from "ai-sdk-ollama";
 import { z } from "zod";
 
 // Define some simple tools
@@ -36,9 +37,7 @@ async function main() {
   console.log("Example 1: Await directly\n");
   const result1 = await runAgentSession(
     {
-      provider: "ollama",
-      model: "qwen2.5:7b",
-      baseURL: "http://localhost:11434",
+      languageModel: ollama("qwen2.5:7b"),
     },
     {
       systemPrompt: `You are a helpful assistant that can do math.
@@ -58,8 +57,7 @@ When you receive a task, complete it using the available tools and then call tas
   console.log("\n=== Example 2: Get sessionId immediately ===\n");
   const session = runAgentSession(
     {
-      provider: "ollama",
-      model: "qwen2.5:7b",
+      languageModel: ollama("qwen2.5:7b"),
     },
     {
       sessionId: "example-session-002",
@@ -103,8 +101,7 @@ When done, call task_complete with a summary.`,
 
   const resumedSession = runAgentSession(
     {
-      provider: "ollama",
-      model: "qwen2.5:7b",
+      languageModel: ollama("qwen2.5:7b"),
     },
     {
       sessionId: "resumed-session-003",
@@ -131,8 +128,7 @@ When done, call task_complete with a summary.`,
 
   const summarizationSession = runAgentSession(
     {
-      provider: "ollama",
-      model: "qwen2.5:7b",
+      languageModel: ollama("qwen2.5:7b"),
     },
     {
       systemPrompt: "You are a helpful assistant that can do math.",

@@ -1,6 +1,7 @@
 // Core types for the agentic loop library
 
-import type { Tool } from "ai";
+import type { Tool, CallSettings } from "ai";
+import type { LanguageModelV3 } from "@ai-sdk/provider";
 import type { JSONObject } from "@ai-sdk/provider";
 import type {
   UserContent,
@@ -12,8 +13,22 @@ import type {
   ToolResultPart,
 } from "@ai-sdk/provider-utils";
 
+/**
+ * Settings applied to each LLM call via defaultSettingsMiddleware.
+ * Covers temperature, topP, topK, maxOutputTokens, maxRetries, timeout, providerOptions, etc.
+ * Excludes abortSignal, which is a one-shot object tied to a specific cancellation scope.
+ */
+export type LanguageModelSettings = Omit<CallSettings, "abortSignal"> & {
+  /**
+   * Provider-specific options, e.g. `{ openai: { reasoningEffort: "high" } }`
+   * or `{ anthropic: { thinking: { type: "enabled", budgetTokens: 10000 } } }`.
+   */
+  providerOptions?: Record<string, JSONObject>;
+};
+
 // Re-export the AI SDK types for convenience
 export type {
+  LanguageModelV3 as LanguageModel,
   UserContent,
   AssistantContent,
   TextPart,
@@ -27,22 +42,23 @@ export type {
  * Configuration for the LLM model provider
  */
 export interface ModelConfig {
-  /** Provider: "ollama", "openai", or "anthropic" */
-  provider: "ollama" | "openai" | "anthropic";
-  /** Model name (e.g., "gpt-4o", "claude-3-5-sonnet-20241022", "gpt-oss:20b-128k") */
-  model: string;
-  /** API key for OpenAI/Anthropic (not needed for Ollama) */
-  apiKey?: string;
-  /** Base URL for Ollama */
-  baseURL?: string;
-  /** Sampling temperature (0-2 for OpenAI, 0-1 for Anthropic/Ollama) */
-  temperature?: number;
+  /** A pre-configured AI SDK LanguageModelV3 instance */
+  languageModel: LanguageModelV3;
   /**
-   * Provider-specific options passed directly to the AI SDK's generateText `providerOptions`.
-   * Keyed by provider name, e.g. `{ openai: { reasoningEffort: "high" } }` or
-   * `{ anthropic: { thinking: { type: "enabled", budgetTokens: 10000 } } }`.
+   * Settings applied to every main agent LLM call (temperature, topP, providerOptions, etc.).
+   * The library wraps the model with defaultSettingsMiddleware using these values.
    */
-  providerOptions?: Record<string, JSONObject>;
+  languageModelSettings?: LanguageModelSettings;
+  /**
+   * Optional separate model to use for summarization.
+   * Falls back to languageModel + languageModelSettings when not provided.
+   */
+  summaryLanguageModel?: LanguageModelV3;
+  /**
+   * Settings for the summary model. Only used when summaryLanguageModel is provided.
+   * Fully independent from languageModelSettings.
+   */
+  summaryLanguageModelSettings?: LanguageModelSettings;
 }
 
 /**

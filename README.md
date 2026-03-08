@@ -8,15 +8,23 @@ A lightweight, functional library for running agentic loops with LLMs, tool call
 npm install @itaylor/agentic-loop
 ```
 
+You'll also need an AI SDK provider package for whichever LLM you're using, e.g.:
+
+```bash
+npm install @ai-sdk/openai
+# or @ai-sdk/anthropic, @ai-sdk/google, ai-sdk-ollama, etc.
+```
+
 ## Quick Start
 
 ```typescript
 import { runAgentSession } from "@itaylor/agentic-loop";
+import { openai } from "@ai-sdk/openai";
 import { z } from "zod";
 
 // Simple case - await directly
 const result = await runAgentSession(
-  { provider: "openai", model: "gpt-4o", apiKey: process.env.OPENAI_API_KEY },
+  { languageModel: openai("gpt-4o") },
   {
     tools: {
       search: {
@@ -40,7 +48,7 @@ const result = await session.promise;
 ## Features
 
 - **Multi-turn conversations** with automatic tool calling
-- **Multiple LLM providers** (OpenAI, Anthropic, Ollama)
+- **Any AI SDK provider** (OpenAI, Anthropic, Google, Ollama, Mistral, and more, anything that is supported by AI SDK)
 - **Built-in task completion** - agents call `task_complete` when done
 - **Session suspension** - pause sessions to wait for external events (approval, async ops, etc.)
 - **Session resumption** - continue from saved messages after crashes
@@ -60,23 +68,47 @@ The session object is "thenable" - you can await it directly.
 **ModelConfig:**
 ```typescript
 {
-  provider: "openai" | "anthropic" | "ollama";
-  model: string;
-  apiKey?: string;         // Required for OpenAI/Anthropic
-  baseURL?: string;        // For Ollama (default: http://127.0.0.1:11434)
-  temperature?: number;    // Sampling temperature
-  providerOptions?: Record<string, JSONObject>;  // Provider-specific options (passed directly to AI SDK)
+  languageModel: LanguageModel;                   // Any AI SDK LanguageModelV3 instance
+  languageModelSettings?: LanguageModelSettings;  // Applied to every agent LLM call
+  summaryLanguageModel?: LanguageModel;           // Optional separate model for summarization
+  summaryLanguageModelSettings?: LanguageModelSettings; // Settings for summary model only
 }
 ```
 
-Examples of `providerOptions`:
+`languageModel` accepts any AI SDK-compatible model instance:
+
 ```typescript
-// OpenAI reasoning effort (o-series models)
-{ openai: { reasoningEffort: "high" } }
+import { openai } from "@ai-sdk/openai";
+import { anthropic } from "@ai-sdk/anthropic";
+import { google } from "@ai-sdk/google";
+import { ollama } from "ai-sdk-ollama";
+
+{ languageModel: openai("gpt-4o") }
+{ languageModel: anthropic("claude-opus-4-5") }
+{ languageModel: google("gemini-2.0-flash") }
+{ languageModel: ollama("llama3.2") }
+```
+
+`LanguageModelSettings` covers `temperature`, `topP`, `topK`, `maxOutputTokens`, `providerOptions`, and other per-call settings:
+
+```typescript
+// OpenAI reasoning effort
+{ languageModelSettings: { providerOptions: { openai: { reasoningEffort: "high" } } } }
 
 // Anthropic extended thinking
-{ anthropic: { thinking: { type: "enabled", budgetTokens: 10000 } } }
+{ languageModelSettings: { providerOptions: { anthropic: { thinking: { type: "enabled", budgetTokens: 10000 } } } } }
+
+// Cheap fast model for summarization, expensive reasoning model for agent work
+{
+  languageModel: anthropic("claude-opus-4-5"),
+  languageModelSettings: { providerOptions: { anthropic: { thinking: { type: "enabled", budgetTokens: 10000 } } } },
+  summaryLanguageModel: anthropic("claude-haiku-4-5"),
+  summaryLanguageModelSettings: { temperature: 0 },
+}
 ```
+
+When `summaryLanguageModel` is not provided, summarization uses `languageModel` + `languageModelSettings`.
+When `summaryLanguageModel` is provided, `summaryLanguageModelSettings` is fully independent — no fallback from the main settings.
 
 **AgentSessionConfig:**
 ```typescript
@@ -175,8 +207,10 @@ When the agent calls tools, the AI SDK automatically creates messages with struc
 ### Basic Usage
 
 ```typescript
+import { ollama } from "ai-sdk-ollama";
+
 const result = await runAgentSession(
-  { provider: "ollama", model: "qwen2.5:7b" },
+  { languageModel: ollama("qwen2.5:7b") },
   {
     tools: { /* your tools */ },
     initialMessage: "Summarize the three laws of thermodynamics.",
@@ -514,7 +548,7 @@ tool with a summary. If you are not done yet, please continue working.
 
 **Functional design** - Pure functions, no classes
 **Event-driven** - Callbacks for all state changes
-**Provider-agnostic** - Works with OpenAI, Anthropic, Ollama
+**Provider-agnostic** - Works with any AI SDK provider
 **Minimal dependencies** - No MCP, no file I/O, no frameworks
 **Separation of concerns** - Library handles loop, caller handles tools/persistence
 
