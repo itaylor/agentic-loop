@@ -458,6 +458,45 @@ describe("Agent Session Integration Tests", () => {
       assert.ok(result.finalOutput);
       assert.ok(result.messages.length > 0);
     });
+    it("should use separate summaryLanguageModel with different settings", async () => {
+      const { logger } = createTestFileLogger("context-separate-summary-model");
+      let summarizeCalled = false;
+      const largeContent = "W".repeat(20000);
+
+      // Use summaryLanguageModel with temperature=0 (deterministic) vs main model settings
+      const configWithSummaryModel = {
+        ...TEST_MODEL_CONFIG,
+        summaryLanguageModel: TEST_MODEL_CONFIG.languageModel,
+        summaryLanguageModelSettings: { temperature: 0 },
+      };
+
+      const result = await runAgentSession(configWithSummaryModel, {
+        initialMessage: "Call getLargeData 2 times then complete immediately.",
+        logger,
+        tools: {
+          getLargeData: {
+            description: "Returns large data",
+            inputSchema: z.object({}),
+            execute: async () => ({ data: largeContent }),
+          },
+        },
+        maxTurns: 6,
+        tokenLimit: 1000,
+        callbacks: {
+          onBeforeSummarize: async (sessionId, msgs) => {
+            summarizeCalled = true;
+            return msgs;
+          },
+        },
+      });
+
+      assert.ok(summarizeCalled, "Summarization should have been triggered");
+      assert.ok(
+        result.completionReason === "task_complete" ||
+          result.completionReason === "max_turns",
+        "Should complete gracefully",
+      );
+    });
   });
 
   describe("Error Handling", () => {
