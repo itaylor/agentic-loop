@@ -34,7 +34,12 @@ export function createTestFileLogger(testName: string) {
   }
 
   const logger = {
-    error: (message: string, ...args: any[]) => write("ERROR", message, ...args),
+    // Errors also go to stderr so CI logs show the cause (e.g. an LLM API error), not just
+    // the resulting assertion failure. Full detail stays in the per-test log file.
+    error: (message: string, ...args: any[]) => {
+      write("ERROR", message, ...args);
+      console.error(`[${testName}] ERROR: ${message}`);
+    },
     info: (message: string, ...args: any[]) => write("INFO", message, ...args),
     trace: (message: string, ...args: any[]) => write("TRACE", message, ...args),
   };
@@ -58,7 +63,8 @@ export function createTestFileLogger(testName: string) {
 //   AI_REASONING_EFFORT (with AI_BASE_URL)  -> sent as `reasoning_effort`
 //        default "low" to keep thinking models (e.g. qwen) fast in tests;
 //        e.g. "none", "medium", "xhigh", or "default" to send nothing
-//   OPENAI_API_KEY                         -> OpenAI gpt-4.1-nano (CI)
+//   OPENAI_API_KEY [+ OPENAI_TEST_MODEL]   -> OpenAI, default gpt-6-luna (CI)
+//        (gpt-4.1-nano was shut down 2026-10-23; override the model via OPENAI_TEST_MODEL)
 //   otherwise                              -> local Ollama gpt-oss:20b-128k
 // ---------------------------------------------------------------------------
 
@@ -84,11 +90,16 @@ export function getTestModelConfig(): ModelConfig & { label: string } {
     };
   }
   if (process.env.OPENAI_API_KEY) {
+    const modelId = process.env.OPENAI_TEST_MODEL || "gpt-6-luna";
     return {
-      label: "openai gpt-4.1-nano",
-      languageModel: createOpenAI({ apiKey: process.env.OPENAI_API_KEY })("gpt-4.1-nano"),
+      label: `openai ${modelId}`,
+      languageModel: createOpenAI({ apiKey: process.env.OPENAI_API_KEY })(modelId),
       languageModelSettings: {
-        providerOptions: { openai: { reasoningEffort: "minimal" } },
+        // store:false makes the Responses API provider send full prior items instead of
+        // `item_reference`s to server-stored responses, so the loop never depends on
+        // OpenAI-side state (references fail when responses aren't stored or have expired).
+        // gpt-6-luna accepts none|low|medium|high|xhigh|max ("minimal" is not supported).
+        providerOptions: { openai: { reasoningEffort: "low", store: false } },
       },
     };
   }

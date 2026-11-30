@@ -647,7 +647,7 @@ npm test           # all tests: mock-model tests + live-LLM tests
 ```
 
 The live-LLM tests use, in order of precedence: an OpenAI-compatible server
-(`AI_BASE_URL`, `AI_MODEL`, optional `AI_API_KEY`), OpenAI (`OPENAI_API_KEY`, gpt-4.1-nano),
+(`AI_BASE_URL`, `AI_MODEL`, optional `AI_API_KEY`), OpenAI (`OPENAI_API_KEY`, default gpt-6-luna, override with `OPENAI_TEST_MODEL`),
 or a local Ollama `gpt-oss:20b-128k`:
 
 ```bash
