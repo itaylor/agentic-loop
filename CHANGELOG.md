@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.5.1
+
+### Fixed
+
+- `inject()` no longer silently drops messages injected after the session's last turn (for example
+  from inside `onComplete`). Previously it returned `true` even though the inbox had already been
+  drained into `result.undeliveredMessages`, so the message was lost. It now returns `false` once
+  the session starts building its result: a `true` return always means the message is delivered
+  or reported in `undeliveredMessages`.
+
 ## 0.5.0
 
 ### Breaking changes

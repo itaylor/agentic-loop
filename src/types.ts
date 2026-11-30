@@ -431,8 +431,9 @@ export interface AgentSession {
 
   /**
    * Queue a user message for the agent. Queued messages are appended to the history
-   * at the start of the next turn. Returns false if the session has already ended
-   * (the message is not delivered).
+   * at the start of the next turn. Returns false once the session has finished its
+   * last turn, including while onComplete runs (the message is not delivered). A true
+   * return means the message is delivered or reported in result.undeliveredMessages.
    */
   inject: (message: string | Message) => boolean;
 

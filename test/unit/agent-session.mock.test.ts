@@ -800,6 +800,31 @@ describe("agent-session (mock model)", () => {
       assert.deepStrictEqual(result.undeliveredMessages, [{ role: "user", content: "late news" }]);
     });
 
+    // Regression (0.5.1): inject() used to return true while onComplete ran, after the inbox
+    // had already been drained into undeliveredMessages, silently dropping the message.
+    it("refuses messages injected while onComplete runs instead of dropping them", async () => {
+      let session: ReturnType<typeof runAgentSession>;
+      let injectedDuringComplete: boolean | undefined;
+      let doneDuringComplete: boolean | undefined;
+      session = runAgentSession(
+        { languageModel: scripted([complete()]) },
+        {
+          tools: {},
+          logger: quiet,
+          callbacks: {
+            onComplete: async () => {
+              doneDuringComplete = session.done;
+              injectedDuringComplete = session.inject("too late");
+            },
+          },
+        },
+      );
+      const result = await session;
+      assert.strictEqual(doneDuringComplete, false);
+      assert.strictEqual(injectedDuringComplete, false);
+      assert.deepStrictEqual(result.undeliveredMessages, []);
+    });
+
     it("an injected message replaces the idle nudge", async () => {
       let session: ReturnType<typeof runAgentSession>;
       const model = scripted([

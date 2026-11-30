@@ -406,8 +406,9 @@ the provider does not report them.
 ### Injecting Messages
 
 `session.inject(message)` queues a user message (a string or a `Message`) that is appended at the start of
-the next turn. It returns `false` if the session has already ended. Messages still queued when the
-session ends are returned in `result.undeliveredMessages` so an orchestrator can re-route them.
+the next turn. It returns `false` once the session has finished its last turn (including while the
+`onComplete` callback is running), so a `true` return always means the message will either be
+delivered or appear in `result.undeliveredMessages`, which an orchestrator can use to re-route it.
 
 ```typescript
 const session = runAgentSession(modelConfig, { tools, initialMessage: "Work on task X" });

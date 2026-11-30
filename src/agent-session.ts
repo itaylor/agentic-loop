@@ -505,6 +505,8 @@ export function runAgentSession(
   };
 
   let done = false;
+  // True once the session has started building its result; inject() is refused from then on.
+  let closed = false;
 
   const buildResult = (): AgentSessionResult => ({
     sessionId,
@@ -564,6 +566,10 @@ export function runAgentSession(
       state.finalOutput = "(no output)";
     }
 
+    // Close the mailbox before buildResult() drains it into undeliveredMessages, so a
+    // message injected later (e.g. from inside onComplete) is refused (inject() returns
+    // false) instead of being pushed into an inbox nobody will read again.
+    closed = true;
     const result = buildResult();
     try {
       if (sessionConfig.callbacks?.onComplete) {
@@ -609,7 +615,7 @@ export function runAgentSession(
       return settled;
     },
     inject: (message: string | Message): boolean => {
-      if (done) return false;
+      if (done || closed) return false;
       rt.inbox.push(typeof message === "string" ? { role: "user", content: message } : message);
       return true;
     },
