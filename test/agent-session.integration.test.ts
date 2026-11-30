@@ -15,23 +15,20 @@ import type {
   SessionSuspendInfo,
 } from "../src/types.js";
 import { z } from "zod";
-import { createTestFileLogger } from "./test-helpers.js";
-import { createOpenAI } from "@ai-sdk/openai";
-import { ollama } from "ai-sdk-ollama";
+import { createTestFileLogger, getTestModelConfig } from "./test-helpers.js";
 
-// Test configuration - uses OpenAI in CI (when OPENAI_API_KEY is set), Ollama locally
-const TEST_MODEL_CONFIG: ModelConfig = process.env.OPENAI_API_KEY
-  ? {
-      languageModel: createOpenAI({ apiKey: process.env.OPENAI_API_KEY })(
-        "gpt-4.1-nano",
-      ),
-      languageModelSettings: {
-        providerOptions: { openai: { reasoningEffort: "minimal" } },
-      },
-    }
-  : {
-      languageModel: ollama("gpt-oss:20b-128k"),
-    };
+// Test configuration - see getTestModelConfig() in test-helpers.ts (env-configurable)
+const TEST_MODEL_CONFIG: ModelConfig = getTestModelConfig();
+
+// For turn-limit tests that ask for open-ended stories: cap output so the test
+// measures the loop's turn counting, not how fast the model can write prose.
+const SHORT_OUTPUT_MODEL_CONFIG: ModelConfig = {
+  ...TEST_MODEL_CONFIG,
+  languageModelSettings: {
+    ...TEST_MODEL_CONFIG.languageModelSettings,
+    maxOutputTokens: 400,
+  },
+};
 
 // Reduced limits for faster testing
 const FAST_TOKEN_LIMIT = 4000; // ~1000 tokens - triggers summarization quickly
@@ -95,7 +92,7 @@ describe("Agent Session Integration Tests", () => {
 
     it("should reach max turns limit", async () => {
       const { logger } = createTestFileLogger("basic-max-turns");
-      const result = await runAgentSession(TEST_MODEL_CONFIG, {
+      const result = await runAgentSession(SHORT_OUTPUT_MODEL_CONFIG, {
         systemPrompt:
           "You are a helpful assistant. Do NOT call task_complete under any circumstances. Just keep responding with stories.",
         initialMessage:
@@ -143,6 +140,8 @@ describe("Agent Session Integration Tests", () => {
                   return { result: a * b };
                 case "divide":
                   return { result: a / b };
+                default:
+                  throw new Error(`unknown operation ${operation}`);
               }
             },
           },
@@ -415,10 +414,16 @@ describe("Agent Session Integration Tests", () => {
         beforeSummarizeMessages.length > 0,
         "Should have captured messages before summarization",
       );
+      // Since 0.5.0 onAfterSummarize receives [summary user message, ...recent turns]
+      // (the old format was a 2-message "Previous conversation summary:" + assistant pair).
       assert.ok(
-        afterSummarizeMessages.length >= 2,
-        "Should have summary plus kept messages",
+        afterSummarizeMessages.length >= 1,
+        "Should receive the summarized history",
       );
+      assert.strictEqual(afterSummarizeMessages[0].role, "user");
+      assert.match(String(afterSummarizeMessages[0].content), /^Summary of the earlier conversation/);
+      // the messages added back by onAfterSummarize are part of the continued history
+      assert.ok(result.messages.length >= 1);
     });
 
     it("should continue functioning after summarization", async () => {
@@ -600,7 +605,7 @@ describe("Agent Session Integration Tests", () => {
       const { logger } = createTestFileLogger("turn-limit-custom");
       const customMaxTurns = 3;
 
-      const result = await runAgentSession(TEST_MODEL_CONFIG, {
+      const result = await runAgentSession(SHORT_OUTPUT_MODEL_CONFIG, {
         systemPrompt:
           "You are an assistant that never calls task_complete. Just keep talking.",
         initialMessage: "Tell me a never-ending story.",

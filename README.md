@@ -8,6 +8,10 @@ A lightweight, functional library for running agentic loops with LLMs, tool call
 npm install @itaylor/agentic-loop
 ```
 
+Requires **AI SDK v7** (`ai@^7`) and a provider that implements `LanguageModelV4`
+(e.g. `@ai-sdk/openai@^4`, `@ai-sdk/anthropic@^4`, `ai-sdk-ollama@^4`).
+Upgrading from 0.4.x? See [Migrating from 0.4 (AI SDK v6) to 0.5 (AI SDK v7)](#migrating-from-04-ai-sdk-v6-to-05-ai-sdk-v7).
+
 You'll also need an AI SDK provider package for whichever LLM you're using, e.g.:
 
 ```bash
@@ -52,8 +56,12 @@ const result = await session.promise;
 - **Built-in task completion** - agents call `task_complete` when done
 - **Session suspension** - pause sessions to wait for external events (approval, async ops, etc.)
 - **Session resumption** - continue from saved messages after crashes
-- **Token management** - automatic summarization when approaching limits
-- **Error handling** - automatic retries with errors added to conversation
+- **Token management** - usage-driven summarization that keeps recent turns verbatim
+- **Error handling** - classified LLM errors, bounded retries with backoff + jitter for transient failures
+- **Cancellation** - `stop()` / `AbortSignal` abort in-flight LLM calls and tools; per-request and per-tool timeouts
+- **Usage reporting** - running token totals and an `onUsage` callback for budget enforcement
+- **Message injection** - `session.inject()` delivers messages to a running agent
+- **Anthropic prompt caching** - opt-in `promptCaching: true`
 - **Idle detection** - nudges agents stuck in thinking loops
 - **Event callbacks** - hooks for logging, persistence, monitoring
 - **Functional design** - no classes, pure functions
@@ -62,13 +70,13 @@ const result = await session.promise;
 
 ### `runAgentSession(modelConfig, sessionConfig): AgentSession`
 
-Returns immediately with session object containing `sessionId`, `initialMessage`, and `promise`.
+Returns immediately with session object containing `sessionId`, `initialMessage`, `promise`, `stop()` and `inject()`.
 The session object is "thenable" - you can await it directly.
 
 **ModelConfig:**
 ```typescript
 {
-  languageModel: LanguageModel;                   // Any AI SDK LanguageModelV3 instance
+  languageModel: LanguageModel;                   // Any AI SDK v7 LanguageModelV4 instance
   languageModelSettings?: LanguageModelSettings;  // Applied to every agent LLM call
   summaryLanguageModel?: LanguageModel;           // Optional separate model for summarization
   summaryLanguageModelSettings?: LanguageModelSettings; // Settings for summary model only
@@ -89,7 +97,10 @@ import { ollama } from "ai-sdk-ollama";
 { languageModel: ollama("llama3.2") }
 ```
 
-`LanguageModelSettings` covers `temperature`, `topP`, `topK`, `maxOutputTokens`, `providerOptions`, and other per-call settings:
+`LanguageModelSettings` covers generation settings — `temperature`, `topP`, `topK`, `maxOutputTokens`,
+`stopSequences`, `seed`, `reasoning`, `headers` and `providerOptions` — and is passed straight to `generateText`.
+Request-level controls are configured on the session instead (`llmMaxRetries`, `llmTimeout`, `abortSignal`);
+`maxRetries` / `timeout` in settings are ignored with a warning.
 
 ```typescript
 // OpenAI reasoning effort
@@ -117,11 +128,25 @@ When `summaryLanguageModel` is provided, `summaryLanguageModelSettings` is fully
   tools: Record<string, Tool>;
   sessionId?: string;           // Auto-generated if not provided
   messages?: Message[];         // Resume from saved messages (ignored if empty)
+  turnCount?: number;           // When resuming: cumulative turns so far (persist result.totalTurns)
   initialMessage?: string;      // Starting message for fresh sessions (ignored if messages provided)
-  maxTurns?: number;            // Default: 50
-  tokenLimit?: number;          // Trigger summarization
-  llmTimeout?: number;          // LLM call timeout (ms)
-  toolTimeout?: number;         // Tool call timeout (ms)
+
+  maxTurns?: number;            // Turns per run (default: 50). A resume gets a fresh budget.
+  maxTotalTurns?: number;       // Optional lifetime cap on the cumulative turn count
+
+  tokenLimit?: number;          // Prompt size (tokens) that triggers summarization
+  keepRecentTurns?: number;     // Turns kept verbatim when summarizing (default: 2)
+  summaryChunkTokens?: number;  // Max tokens per summarizer call (default: tokenLimit / 2)
+
+  llmTimeout?: number;          // Per-request LLM timeout (ms); excludes tool time
+  toolTimeout?: number;         // Per-call tool timeout (ms)
+  llmMaxRetries?: number;       // Retries for transient LLM errors (default: 3)
+  llmRetryBaseDelayMs?: number; // Exponential backoff base (default: 1000)
+  llmRetryMaxDelayMs?: number;  // Backoff cap (default: 30000)
+  abortSignal?: AbortSignal;    // External cancellation (same as stop())
+
+  promptCaching?: boolean;      // Anthropic prompt caching (default: false)
+
   logger?: Logger;              // Custom logger
   callbacks?: SessionCallbacks; // Event hooks
   metadata?: Record<string, any>;
@@ -135,6 +160,9 @@ When `summaryLanguageModel` is provided, `summaryLanguageModelSettings` is fully
   initialMessage: string;           // The message that started the session
   promise: Promise<AgentSessionResult>;
   then: (...) => ...;               // Makes it awaitable
+  stop(): Promise<void>;            // Abort in-flight work; resolves when the loop exits
+  inject(message: string | Message): boolean; // Queue a user message for the next turn
+  readonly done: boolean;           // True once the loop has exited
 }
 ```
 
@@ -143,12 +171,15 @@ When `summaryLanguageModel` is provided, `summaryLanguageModelSettings` is fully
 {
   sessionId: string;
   finalOutput: string;
-  totalTurns: number;
-  completionReason: "task_complete" | "max_turns" | "error" | "suspended";
+  totalTurns: number;     // Cumulative, including resumed history
+  turnsThisRun: number;
+  completionReason: "task_complete" | "max_turns" | "error" | "suspended" | "stopped";
   messages: Message[];
   taskResult?: any;    // Data from task_complete tool
   suspendInfo?: SessionSuspendInfo;  // Present if suspended
-  error?: Error;
+  usage: UsageTotals;  // Token totals for this run (see Usage Reporting)
+  undeliveredMessages: Message[];    // inject()ed messages that were never delivered
+  error?: Error;       // Present when completionReason is "error"
 }
 ```
 
@@ -163,13 +194,14 @@ All callbacks receive `sessionId` as first parameter:
   onToolCall?: (sessionId: string, info: ToolCallInfo) => void | Promise<void>;
   onToolResult?: (sessionId: string, info: ToolResultInfo) => void | Promise<void>;
   onError?: (sessionId: string, info: ErrorInfo) => void | Promise<void>;
+  onUsage?: (sessionId: string, info: UsageInfo) => void | Promise<void>;
   onComplete?: (sessionId: string, info: SessionCompleteInfo) => void | Promise<void>;
   onMessagesUpdate?: (sessionId: string, messages: Message[]) => void | Promise<void>;
-  
+
   // Summarization callbacks (library handles the LLM call)
   onBeforeSummarize?: (sessionId: string, messages: Message[]) => Message[] | Promise<Message[]>;
   onAfterSummarize?: (sessionId: string, summarizedMessages: Message[]) => Message[] | Promise<Message[]>;
-  
+
   // Suspension callback
   onSuspend?: (sessionId: string, info: SessionSuspendInfo) => void | Promise<void>;
 }
@@ -177,30 +209,17 @@ All callbacks receive `sessionId` as first parameter:
 
 ### Messages
 
-The `Message` type reflects the actual AI SDK message structure. Messages can contain simple text or complex content with tool calls, results, images, and files:
+`Message` is the AI SDK model message type without `system`: `UserModelMessage | AssistantModelMessage | ToolModelMessage`.
 
-```typescript
-type Message = 
-  | {
-      role: "user";
-      content: string | Array<TextPart | ImagePart | FilePart>;
-    }
-  | {
-      role: "assistant";
-      content: string | Array<TextPart | FilePart | ToolCallPart | ToolResultPart>;
-    };
-```
-
-**Simple text messages:**
 ```typescript
 { role: "user", content: "Hello!" }
 { role: "assistant", content: "Hi there!" }
+{ role: "assistant", content: [{ type: "tool-call", toolCallId, toolName, input }] }
+{ role: "tool", content: [{ type: "tool-result", toolCallId, toolName, output }] }
 ```
 
-**Complex messages with tool calls/results:**
-When the agent calls tools, the AI SDK automatically creates messages with structured content arrays containing `ToolCallPart` and `ToolResultPart` objects. These are handled internally by the library.
-
-**For most use cases**, you can treat message content as strings. The library handles the complex formats automatically when tools are used.
+When the agent calls tools, the AI SDK produces an assistant message with `ToolCallPart`s followed by a
+`tool` message with the results. Persist and restore `result.messages` as-is.
 
 ## Examples
 
@@ -243,13 +262,15 @@ const result = await session.promise;
 
 ```typescript
 // Server crashed, restarting...
-const savedMessages = await db.loadMessages("session-123");
+const saved = await db.loadSession("session-123"); // { messages, totalTurns }
 
 const session = runAgentSession(modelConfig, {
-  sessionId: "session-123",   // Same ID
-  messages: savedMessages,    // Continue from here
+  sessionId: "session-123",     // Same ID
+  messages: saved.messages,     // Continue from here
+  turnCount: saved.totalTurns,  // Optional: keep the cumulative turn count
   systemPrompt: "...",
   tools: myTools,
+  maxTurns: 50,                 // Budget for this run (not lifetime)
 });
 
 const result = await session.promise;
@@ -308,58 +329,98 @@ const result = await session.promise;
 
 ### Token Summarization
 
-The library automatically summarizes messages when approaching the token limit:
+When the prompt grows past `tokenLimit`, the older part of the history is summarized and the most
+recent `keepRecentTurns` turns are kept verbatim:
 
 ```typescript
 const result = await runAgentSession(modelConfig, {
-  systemPrompt: "...",
   tools: myTools,
-  tokenLimit: 100000, // ~25k tokens - triggers summarization
+  tokenLimit: 100_000,   // tokens
+  keepRecentTurns: 3,    // default 2
   callbacks: {
-    // Optional: modify messages before summarization
-    onBeforeSummarize: async (sessionId, messages) => {
-      console.log(`[${sessionId}] Summarizing ${messages.length} messages`);
-      // Example: keep last 10 messages out of summarization
-      return messages.slice(0, -10);
-    },
-    
-    // Optional: modify messages after summarization
-    onAfterSummarize: async (sessionId, summarizedMessages) => {
-      console.log(`[${sessionId}] Summary complete`);
-      // Example: append the last 10 messages we kept
-      return [...summarizedMessages, ...recentMessages];
-    },
+    // Receives the OLDER messages that are about to be summarized
+    onBeforeSummarize: async (sessionId, older) => older.filter(isInteresting),
+    // Receives [summary user message, ...recent turns]; return the history to continue with
+    onAfterSummarize: async (sessionId, compacted) => [pinnedContext, ...compacted],
   },
 });
 ```
 
 **How it works:**
-1. Library detects token limit approaching
-2. Calls `onBeforeSummarize(sessionId, messages)` → returns messages to summarize
-   - Default: all messages are summarized
-   - Example: Remove system prompts, keep recent messages
-3. Library calls the LLM to summarize the messages
-4. Creates summary as 2 messages: "Previous conversation summary:" + summary text
-5. Calls `onAfterSummarize(sessionId, summarizedMessages)` → returns final messages
-   - Default: just the summary (2 messages)
-   - Example: Add back system prompts, append recent messages
-6. Replaces message history and continues
+1. Before each LLM call the prompt size is measured: the provider-reported `usage.inputTokens` of the
+   previous call plus an estimate of messages added since. Without usage (first call, resumed history,
+   providers that don't report it) it falls back to a ~4 chars/token estimate of system prompt + tool
+   schemas + messages.
+2. If it exceeds `tokenLimit`, the history is split so the last `keepRecentTurns` turns (with their tool
+   calls and results kept together) stay verbatim.
+3. `onBeforeSummarize(sessionId, older)` may filter the older messages.
+4. The older messages are summarized with `summaryLanguageModel` (or the main model). Large histories are
+   summarized in chunks of `summaryChunkTokens`, each call refining the previous summary.
+5. The new history is one user message containing the summary followed by the recent turns;
+   `onAfterSummarize` may modify it. The history never ends on an assistant message (Anthropic treats
+   that as prefill); a "Please continue." user message is appended if needed.
+6. If a call fails with a context-length error, the history is compacted and the call retried once.
 
-**Examples:**
+Summarization calls count towards `usage` (`source: "summarization"` in `onUsage`).
+
+### Stopping, Timeouts and Cancellation
 
 ```typescript
-// Keep last 10 messages
-onBeforeSummarize: (sessionId, messages) => messages.slice(0, -10),
-onAfterSummarize: (sessionId, summary) => [...summary, ...messages.slice(-10)],
+const session = runAgentSession(modelConfig, {
+  tools,
+  llmTimeout: 120_000,  // per LLM request (each retry attempt); tool time not included
+  toolTimeout: 30_000,  // per tool call
+  abortSignal: request.signal, // optional external cancellation
+});
 
-// Remove system prompts before, add back after
-onBeforeSummarize: (sessionId, messages) => 
-  messages.filter(m => !m.content.startsWith('You are')),
-onAfterSummarize: (sessionId, summary) => 
-  [{ role: 'user', content: systemPrompt }, ...summary],
+// later…
+await session.stop(); // aborts the in-flight LLM request and running tools
+const result = await session; // completionReason: "stopped"
 ```
 
-**No LLM setup needed** - library handles the heavy lifting!
+- `stop()` resolves once the loop has exited, immediately if it already has.
+- The session's signal is forwarded by the AI SDK to every tool as `options.abortSignal`; with `toolTimeout`
+  it also fires when the tool times out. A tool that ignores the signal is still failed (reported to the
+  model as a tool error), though its underlying work keeps running in the background.
+- A timed-out LLM request is aborted (no tools from it run) and retried as a transient error.
+
+### Usage Reporting
+
+```typescript
+const session = runAgentSession(modelConfig, {
+  tools,
+  callbacks: {
+    onUsage: (sessionId, { source, usage, totals }) => {
+      if (totals.inputTokens + totals.outputTokens > BUDGET) void session.stop();
+    },
+  },
+});
+const { usage } = await session;
+// { inputTokens, outputTokens, totalTokens, cachedInputTokens, cacheWriteInputTokens,
+//   reasoningTokens, llmCalls, turns, summarizations }
+```
+
+Totals cover every successful LLM call of this run, including summarization calls. Token fields are 0 when
+the provider does not report them.
+
+### Injecting Messages
+
+`session.inject(message)` queues a user message (a string or a `Message`) that is appended at the start of
+the next turn. It returns `false` if the session has already ended. Messages still queued when the
+session ends are returned in `result.undeliveredMessages` so an orchestrator can re-route them.
+
+```typescript
+const session = runAgentSession(modelConfig, { tools, initialMessage: "Work on task X" });
+teamBus.on("message", (text) => session.inject(`Message from teammate: ${text}`));
+```
+
+### Prompt Caching (Anthropic)
+
+`promptCaching: true` marks the system prompt and the last message of every request with
+`providerOptions.anthropic.cacheControl = { type: "ephemeral" }`, so each turn reads the previous turn's
+prefix from the cache. The options are namespaced under `anthropic`, so other providers ignore them, and
+the markers are not stored in `result.messages`. Cache reads/writes show up as `usage.cachedInputTokens` /
+`usage.cacheWriteInputTokens`.
 
 ## Built-in Tools
 
@@ -517,32 +578,57 @@ See [examples/suspension.ts](./examples/suspension.ts) for complete working exam
 
 ## Error Handling
 
-- **LLM errors** - Retry with error in conversation
-- **Tool parsing errors** - Report to agent for correction
-- **Tool execution errors** - Caught and logged
-- **Timeouts** - Configurable for LLM and tools
+- **Transient LLM errors** (429, 408, 5xx, network errors, `llmTimeout`) are retried up to `llmMaxRetries`
+  times with exponential backoff plus jitter (`llmRetryBaseDelayMs`, capped at `llmRetryMaxDelayMs`;
+  `Retry-After` headers are honored). The AI SDK's own retry is disabled (`maxRetries: 0`), so these are
+  the only retries.
+- **Non-retryable LLM errors** (400, 401/403, other 4xx, context-length after one compaction attempt, or
+  retries exhausted) end the session with `completionReason: "error"` and `result.error` set to the
+  original error. Error text is never added to the conversation.
+- **Tool parsing errors** are reported to the agent for correction (`phase: "tool_call"`).
+- **Tool execution errors / timeouts** are returned to the model as tool errors and reported via `onError`
+  (`phase: "tool_execution"`).
 
 ```typescript
 const result = await runAgentSession(modelConfig, {
-  llmTimeout: 60000,  // 60 seconds
-  toolTimeout: 30000, // 30 seconds
+  llmTimeout: 60000,
+  toolTimeout: 30000,
+  llmMaxRetries: 5,
   callbacks: {
     onError: async (sessionId, info) => {
-      console.error(`[${sessionId}] Error in ${info.phase}:`, info.error);
+      // info.phase, info.errorKind ("rate_limit" | "server" | "network" | "timeout" |
+      //   "context_overflow" | "auth" | "invalid_request" | "unknown"), info.attempt, info.willRetry
       await monitoring.logError(sessionId, info);
     },
   },
 });
+if (result.completionReason === "error") console.error(result.error);
 ```
 
 ## Idle Detection
 
-If agent produces text without calling tools for 2 turns, a reminder is automatically sent:
+The loop never sends a history that ends with an assistant message. If the agent replies with text but
+no tool calls, the next turn adds "Please continue."; after 2 such idle turns it sends a reminder instead:
 
 ```
-REMINDER: If you have completed your task, you must call the task_complete 
+REMINDER: If you have completed your task, you must call the task_complete
 tool with a summary. If you are not done yet, please continue working.
 ```
+
+## Migrating from 0.4 (AI SDK v6) to 0.5 (AI SDK v7)
+
+1. Upgrade `ai` to `^7` and your provider packages to their v7-compatible majors
+   (`@ai-sdk/openai@^4`, `@ai-sdk/anthropic@^4`, `ai-sdk-ollama@^4`, …). Models are now `LanguageModelV4`.
+2. Handle the new `completionReason: "stopped"` (previously `stop()` reported `"max_turns"`).
+3. LLM errors no longer turn into "ERROR: … Please try again." user messages: transient errors are retried,
+   others end the session with `"error"`. Tune with `llmMaxRetries` / `llmRetryBaseDelayMs`.
+4. `maxTurns` is now per run. When resuming, pass `turnCount: previousResult.totalTurns` to keep the
+   cumulative count, and `maxTotalTurns` if you want a lifetime cap.
+5. Remove `maxRetries` / `timeout` from `languageModelSettings` (they never took effect); use
+   `llmMaxRetries` / `llmTimeout`.
+6. Summarization keeps recent turns verbatim and produces a single summary user message;
+   `onBeforeSummarize` receives only the older messages.
+7. `Message` now includes `role: "tool"` messages.
 
 ## Architecture
 
@@ -551,6 +637,22 @@ tool with a summary. If you are not done yet, please continue working.
 **Provider-agnostic** - Works with any AI SDK provider
 **Minimal dependencies** - No MCP, no file I/O, no frameworks
 **Separation of concerns** - Library handles loop, caller handles tools/persistence
+
+## Development
+
+```bash
+npm run build      # clean + compile to dist/
+npm run typecheck  # src and tests
+npm test           # all tests: mock-model tests + live-LLM tests
+```
+
+The live-LLM tests use, in order of precedence: an OpenAI-compatible server
+(`AI_BASE_URL`, `AI_MODEL`, optional `AI_API_KEY`), OpenAI (`OPENAI_API_KEY`, gpt-4.1-nano),
+or a local Ollama `gpt-oss:20b-128k`:
+
+```bash
+AI_BASE_URL=http://127.0.0.1:8080/v1 AI_MODEL=qwen3.8-27b npm test
+```
 
 ## License
 

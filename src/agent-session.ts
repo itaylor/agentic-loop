@@ -1,9 +1,7 @@
-// Agent session - core agentic loop implementation using functional approach
+// Agent session - core agentic loop implementation
 
-import { generateText, wrapLanguageModel, defaultSettingsMiddleware } from "ai";
-import type { Tool } from "ai";
-import type { LanguageModelV3 } from "@ai-sdk/provider";
-import { z } from "zod";
+import type { LanguageModelUsage, ModelMessage, SystemModelMessage, Tool } from "ai";
+import type { LanguageModelV4 } from "@ai-sdk/provider";
 import { randomUUID } from "crypto";
 import {
   ModelConfig,
@@ -19,412 +17,404 @@ import {
   ToolResultInfo,
   ErrorInfo,
   SessionCompleteInfo,
-  SessionSuspendInfo,
   LanguageModelSettings,
+  UsageTotals,
 } from "./types.js";
+import { SessionStoppedError } from "./errors.js";
+import {
+  LLMCallError,
+  generateWithRetry,
+  sanitizeSettings,
+  withRequestTimeout,
+  type RetryOptions,
+} from "./llm.js";
+import {
+  CONTINUE_MESSAGE,
+  SUMMARY_PREFIX,
+  chunkMessages,
+  estimateMessageTokens,
+  estimateStaticTokens,
+  splitForCompaction,
+  summaryPrompt,
+} from "./compaction.js";
+import { buildTools } from "./tools.js";
 
-function applySettings(
-  model: LanguageModelV3,
-  settings?: LanguageModelSettings,
-): LanguageModelV3 {
-  if (!settings) return model;
-  return wrapLanguageModel({
-    model,
-    middleware: defaultSettingsMiddleware({ settings }),
-  });
-}
+const DEFAULT_MAX_TURNS = 50;
+const DEFAULT_KEEP_RECENT_TURNS = 2;
+const DEFAULT_LLM_MAX_RETRIES = 3;
+const DEFAULT_RETRY_BASE_DELAY_MS = 1000;
+const DEFAULT_RETRY_MAX_DELAY_MS = 30000;
+const MAX_IDLE_TURNS = 2; // send the task_complete reminder after this many idle turns
 
-/**
- * Create the built-in task_complete tool
- */
-function createTaskCompleteTool(): Tool {
-  return {
-    description:
-      "Mark the current task as complete. Call this when you have finished all work and deliverables. Provide a summary of what was accomplished.",
-    inputSchema: z.object({
-      summary: z
-        .string()
-        .describe("Summary of what was accomplished and delivered"),
-      result: z.any().optional().describe("Optional structured result data"),
-    }),
-    execute: async (args: { summary: string; result?: any }) => {
-      // Return a special signal that will be caught by the session runner
-      return {
-        __task_complete__: true,
-        summary: args.summary,
-        result: args.result,
-      };
-    },
-  };
-}
-
-/**
- * Create a reminder tool (internal use - for nudging agents who go idle)
- */
 function createReminderMessage(): string {
   return `REMINDER: If you have completed your task, you must call the task_complete tool with a summary of what you accomplished. If you are not done yet, please continue working or explain what you need.`;
 }
 
-/**
- * Estimate token count (rough approximation)
- * This is a simple heuristic: ~4 characters per token
- */
-function estimateTokenCount(messages: Message[]): number {
-  const totalChars = messages.reduce((sum, msg) => {
-    const content = msg.content;
-    // Handle both string content (text messages) and array content (tool calls/results)
-    if (typeof content === "string") {
-      return sum + content.length;
-    }
-    // AI SDK messages with tool calls have content as arrays
-    // Stringify to get actual character count
-    return sum + JSON.stringify(content).length;
-  }, 0);
-  return Math.ceil(totalChars / 4);
+function emptyUsage(): UsageTotals {
+  return {
+    inputTokens: 0,
+    outputTokens: 0,
+    totalTokens: 0,
+    cachedInputTokens: 0,
+    cacheWriteInputTokens: 0,
+    reasoningTokens: 0,
+    llmCalls: 0,
+    turns: 0,
+    summarizations: 0,
+  };
+}
+
+function withCacheControl<T extends { providerOptions?: any }>(message: T): T {
+  const existing = message.providerOptions ?? {};
+  return {
+    ...message,
+    providerOptions: {
+      ...existing,
+      anthropic: { ...(existing.anthropic ?? {}), cacheControl: { type: "ephemeral" } },
+    },
+  };
+}
+
+/** Everything a running session needs, resolved once at start. */
+interface SessionRuntime {
+  sessionId: string;
+  config: AgentSessionConfig;
+  logger: Logger;
+  signal: AbortSignal;
+  model: LanguageModelV4;
+  settings: LanguageModelSettings;
+  summaryModel: LanguageModelV4;
+  summarySettings: LanguageModelSettings;
+  systemPrompt: string;
+  tools: Record<string, Tool>;
+  retry: RetryOptions;
+  keepRecentTurns: number;
+  staticTokens?: number;
+  inbox: Message[];
+}
+
+async function notifyMessages(rt: SessionRuntime, state: SessionState) {
+  await rt.config.callbacks?.onMessagesUpdate?.(rt.sessionId, state.messages);
+}
+
+async function reportError(rt: SessionRuntime, info: ErrorInfo) {
+  await rt.config.callbacks?.onError?.(rt.sessionId, info);
+}
+
+async function recordUsage(
+  rt: SessionRuntime,
+  state: SessionState,
+  usage: LanguageModelUsage | undefined,
+  source: "turn" | "summarization",
+) {
+  const t = state.usage;
+  t.llmCalls++;
+  if (source === "turn") t.turns++;
+  if (usage) {
+    t.inputTokens += usage.inputTokens ?? 0;
+    t.outputTokens += usage.outputTokens ?? 0;
+    t.totalTokens += usage.totalTokens ?? (usage.inputTokens ?? 0) + (usage.outputTokens ?? 0);
+    t.cachedInputTokens += usage.inputTokenDetails?.cacheReadTokens ?? 0;
+    t.cacheWriteInputTokens += usage.inputTokenDetails?.cacheWriteTokens ?? 0;
+    t.reasoningTokens += usage.outputTokenDetails?.reasoningTokens ?? 0;
+  }
+  if (rt.config.callbacks?.onUsage && usage) {
+    await rt.config.callbacks.onUsage(rt.sessionId, {
+      source,
+      turn: state.turnCount,
+      usage,
+      totals: { ...t },
+    });
+  }
+}
+
+/** Build the instructions + messages actually sent to the model (prompt caching applied). */
+function buildRequest(rt: SessionRuntime, messages: Message[]) {
+  if (!rt.config.promptCaching || messages.length === 0) {
+    return {
+      instructions: rt.systemPrompt as string | SystemModelMessage,
+      messages: messages as ModelMessage[],
+    };
+  }
+  const instructions = withCacheControl<SystemModelMessage>({
+    role: "system",
+    content: rt.systemPrompt,
+  });
+  const copy = [...messages] as ModelMessage[];
+  copy[copy.length - 1] = withCacheControl(copy[copy.length - 1]);
+  return { instructions, messages: copy };
+}
+
+/** Current prompt size: provider-reported when available, otherwise estimated. */
+async function currentPromptTokens(rt: SessionRuntime, state: SessionState): Promise<number> {
+  if (state.lastInputTokens != null && state.lastInputMessageCount != null) {
+    return (
+      state.lastInputTokens +
+      estimateMessageTokens(state.messages.slice(state.lastInputMessageCount))
+    );
+  }
+  if (rt.staticTokens == null) {
+    rt.staticTokens = await estimateStaticTokens(rt.systemPrompt, rt.tools);
+  }
+  return rt.staticTokens + estimateMessageTokens(state.messages);
+}
+
+/** Anthropic treats a trailing assistant message as prefill; never send one. */
+function ensureEndsWithUserTurn(state: SessionState, text = CONTINUE_MESSAGE): boolean {
+  const last = state.messages[state.messages.length - 1];
+  if (last && last.role === "assistant") {
+    state.messages.push({ role: "user", content: text });
+    return true;
+  }
+  return false;
 }
 
 /**
- * Summarize messages using the LLM
+ * Summarize the older part of the history, keeping the last N turns verbatim.
+ * Returns true if the history was compacted. Throws SessionStoppedError on stop;
+ * other failures are reported and return false.
  */
-async function summarizeMessages(
-  modelConfig: ModelConfig,
-  messages: Message[],
-): Promise<string> {
-  const conversationText = messages
-    .map((m) => {
-      const content = m.content;
-      const contentStr =
-        typeof content === "string" ? content : JSON.stringify(content);
-      return `${m.role}: ${contentStr}`;
-    })
-    .join("\n\n");
+async function compactHistory(
+  rt: SessionRuntime,
+  state: SessionState,
+  reason: string,
+): Promise<boolean> {
+  const { config, sessionId, logger } = rt;
+  const split = splitForCompaction(state.messages, rt.keepRecentTurns);
+  if (!split) {
+    logger.info(`Compaction skipped (${reason}): nothing old enough to summarize`);
+    return false;
+  }
+  logger.info(
+    `Compacting history (${reason}): summarizing ${split.older.length} messages, keeping ${split.recent.length}`,
+  );
+  try {
+    let toSummarize = split.older;
+    if (config.callbacks?.onBeforeSummarize) {
+      toSummarize = await config.callbacks.onBeforeSummarize(sessionId, split.older);
+      logger.trace(`onBeforeSummarize: ${split.older.length} → ${toSummarize.length} messages`);
+    }
 
-  const summaryPrompt = `Summarize the following conversation concisely, preserving all key decisions, facts, context, and important details. Focus on what was accomplished and what information is essential for continuing the conversation:\n\n${conversationText}`;
+    const chunkTokens =
+      config.summaryChunkTokens ?? Math.max(1000, Math.floor((config.tokenLimit ?? 8000) / 2));
+    const chunks = chunkMessages(toSummarize, chunkTokens);
+    let summary: string | undefined;
+    for (let i = 0; i < chunks.length; i++) {
+      const result = await generateWithRetry({
+        model: rt.summaryModel,
+        settings: rt.summarySettings,
+        prompt: summaryPrompt(chunks[i], summary, i, chunks.length),
+        signal: rt.signal,
+        retry: rt.retry,
+        phase: "summarization",
+        turn: state.turnCount,
+        logger,
+        onError: (info) => reportError(rt, info),
+      });
+      await recordUsage(rt, state, result.totalUsage ?? result.usage, "summarization");
+      summary = result.text;
+    }
 
-  const summaryModel = modelConfig.summaryLanguageModel
-    ? applySettings(
-        modelConfig.summaryLanguageModel,
-        modelConfig.summaryLanguageModelSettings,
-      )
-    : applySettings(
-        modelConfig.languageModel,
-        modelConfig.languageModelSettings,
-      );
+    let next: Message[] = [
+      { role: "user", content: `${SUMMARY_PREFIX}\n\n${summary ?? "(empty)"}` },
+      ...split.recent,
+    ];
+    if (config.callbacks?.onAfterSummarize) {
+      const count = next.length;
+      next = await config.callbacks.onAfterSummarize(sessionId, next);
+      logger.trace(`onAfterSummarize: ${count} → ${next.length} messages`);
+    }
+    const before = state.messages.length;
+    state.messages = next;
+    ensureEndsWithUserTurn(state);
+    state.usage.summarizations++;
+    state.lastInputTokens = undefined;
+    state.lastInputMessageCount = undefined;
+    logger.info(`Messages compacted: ${before} → ${state.messages.length}`);
+    await notifyMessages(rt, state);
+    return true;
+  } catch (error: any) {
+    if (error instanceof SessionStoppedError) throw error;
+    logger.error(`Summarization failed: ${error.message}`);
+    if (!(error instanceof LLMCallError)) {
+      // LLM failures were already reported per attempt by generateWithRetry
+      await reportError(rt, { error, turn: state.turnCount, phase: "summarization" });
+    }
+    return false;
+  }
+}
 
-  const result = await generateText({
-    model: summaryModel,
-    prompt: summaryPrompt,
-  });
+/** Drain injected messages (mailbox) into the history. */
+function drainInbox(rt: SessionRuntime, state: SessionState): number {
+  const n = rt.inbox.length;
+  if (n > 0) {
+    state.messages.push(...rt.inbox.splice(0, n));
+    rt.logger.trace(`Delivered ${n} injected message(s)`);
+  }
+  return n;
+}
 
-  return result.text;
+function endWithError(state: SessionState, error: unknown) {
+  state.shouldContinue = false;
+  state.completionReason = "error";
+  state.error = error instanceof Error ? error : new Error(String(error));
 }
 
 /**
  * Run a single turn of the agentic loop
  */
-async function runTurn(
-  modelConfig: ModelConfig,
-  sessionConfig: AgentSessionConfig,
-  state: SessionState,
-  logger: Logger,
-  sessionId: string,
-): Promise<void> {
+async function runTurn(rt: SessionRuntime, state: SessionState, idle: { turns: number }) {
+  const { config, sessionId, logger } = rt;
+  const callbacks = config.callbacks;
+
   state.turnCount++;
+  state.turnsThisRun++;
   logger.trace(`Starting turn ${state.turnCount}`);
+  await callbacks?.onTurnStart?.(sessionId, state.turnCount);
 
-  // Notify turn start
-  if (sessionConfig.callbacks?.onTurnStart) {
-    await sessionConfig.callbacks.onTurnStart(sessionId, state.turnCount);
+  // Deliver injected messages; never send a history ending on an assistant message
+  let changed = drainInbox(rt, state) > 0;
+  if (changed) {
+    idle.turns = 0;
+  } else if (state.messages[state.messages.length - 1]?.role === "assistant") {
+    idle.turns++;
+    const nudge = idle.turns >= MAX_IDLE_TURNS;
+    if (nudge) {
+      logger.info(`Agent idle for ${idle.turns} turns, sending reminder`);
+      idle.turns = 0;
+    }
+    changed = ensureEndsWithUserTurn(state, nudge ? createReminderMessage() : CONTINUE_MESSAGE);
+  } else {
+    idle.turns = 0;
+  }
+  if (changed) await notifyMessages(rt, state);
+
+  // Compact before calling if the prompt is over the limit
+  if (config.tokenLimit) {
+    const tokens = await currentPromptTokens(rt, state);
+    if (tokens > config.tokenLimit) {
+      logger.info(`Token limit exceeded (${tokens}/${config.tokenLimit}), triggering summarization`);
+      await compactHistory(rt, state, "token limit");
+    }
   }
 
-  // Merge tools with built-in task_complete
-  const allTools = {
-    ...sessionConfig.tools,
-    task_complete: createTaskCompleteTool(),
-  };
-
-  let result: any;
-  try {
-    // Call LLM with timeout if specified
-    const generatePromise = generateText({
-      model: applySettings(
-        modelConfig.languageModel,
-        modelConfig.languageModelSettings,
-      ),
-      system: sessionConfig.systemPrompt || DEFAULT_SYSTEM_PROMPT,
-      messages: state.messages,
-      tools: allTools,
-    });
-
-    if (sessionConfig.llmTimeout) {
-      result = (await Promise.race([
-        generatePromise,
-        new Promise((_, reject) =>
-          setTimeout(
-            () => reject(new Error("LLM call timeout")),
-            sessionConfig.llmTimeout,
-          ),
-        ),
-      ])) as Awaited<ReturnType<typeof generateText>>;
-    } else {
-      result = await generatePromise;
+  // Call the model (compacting and retrying once on context overflow)
+  let result: Awaited<ReturnType<typeof generateWithRetry>>;
+  let overflowRetried = false;
+  for (;;) {
+    const request = buildRequest(rt, state.messages);
+    const sentCount = state.messages.length;
+    try {
+      result = await generateWithRetry({
+        model: rt.model,
+        settings: rt.settings,
+        instructions: request.instructions,
+        messages: request.messages,
+        tools: rt.tools,
+        signal: rt.signal,
+        retry: rt.retry,
+        phase: "llm",
+        turn: state.turnCount,
+        logger,
+        onError: (info) => reportError(rt, info),
+      });
+      state.lastInputMessageCount = sentCount;
+      break;
+    } catch (error: any) {
+      if (error instanceof SessionStoppedError) return;
+      if (
+        error instanceof LLMCallError &&
+        error.classification.kind === "context_overflow" &&
+        !overflowRetried
+      ) {
+        overflowRetried = true;
+        if (await compactHistory(rt, state, "context overflow")) continue;
+      }
+      endWithError(state, error instanceof LLMCallError ? error.original : error);
+      return;
     }
-  } catch (error: any) {
-    // LLM call error - notify and add to conversation for retry
-    logger.error(`LLM call error on turn ${state.turnCount}: ${error.message}`);
-
-    const errorInfo: ErrorInfo = {
-      error,
-      turn: state.turnCount,
-      phase: "llm",
-    };
-
-    if (sessionConfig.callbacks?.onError) {
-      await sessionConfig.callbacks.onError(sessionId, errorInfo);
-    }
-
-    // Add error to conversation so agent can retry
-    const retryMessage = `ERROR: LLM call failed with: ${error.message}\n\nPlease try again.`;
-    state.messages.push({
-      role: "user",
-      content: retryMessage,
-    });
-
-    if (sessionConfig.callbacks?.onMessagesUpdate) {
-      await sessionConfig.callbacks.onMessagesUpdate(sessionId, state.messages);
-    }
-
-    return; // Continue to next turn
   }
 
-  // Log assistant response
+  state.lastInputTokens = result.usage?.inputTokens;
+  await recordUsage(rt, state, result.totalUsage ?? result.usage, "turn");
+
   if (result.text) {
     logger.trace(`Assistant response: ${result.text.substring(0, 200)}...`);
     state.finalOutput = result.text;
+    await callbacks?.onAssistantMessage?.(sessionId, result.text, state.turnCount);
+  }
 
-    if (sessionConfig.callbacks?.onAssistantMessage) {
-      await sessionConfig.callbacks.onAssistantMessage(
-        sessionId,
-        result.text,
-        state.turnCount,
-      );
+  const responseMessages = result.response.messages as Message[];
+  const invalidCallIds = new Set<string>();
+
+  // Tool calls (already executed by the SDK at this point)
+  for (const toolCall of result.toolCalls ?? []) {
+    const tc = toolCall as any;
+    if (tc.invalid === true) {
+      invalidCallIds.add(tc.toolCallId);
+      const error = new Error(tc.error?.message || "Invalid tool call format");
+      logger.error(`Invalid tool call for ${tc.toolName}: ${error.message}`);
+      await reportError(rt, { error, turn: state.turnCount, phase: "tool_call" });
+      continue;
+    }
+    const info: ToolCallInfo = { toolName: tc.toolName, args: tc.input, turn: state.turnCount };
+    logger.trace(`Tool call: ${tc.toolName}`, tc.input);
+    await callbacks?.onToolCall?.(sessionId, info);
+  }
+
+  // Tool execution errors (the SDK already returned them to the model as tool errors)
+  for (const part of (result.content ?? []) as any[]) {
+    if (part.type === "tool-error" && !invalidCallIds.has(part.toolCallId)) {
+      const error = part.error instanceof Error ? part.error : new Error(String(part.error));
+      logger.error(`Tool ${part.toolName} failed: ${error.message}`);
+      await reportError(rt, { error, turn: state.turnCount, phase: "tool_execution" });
     }
   }
 
-  // Handle tool calls
-  if (result.toolCalls && result.toolCalls.length > 0) {
-    logger.trace(`Tool calls: ${result.toolCalls.length}`);
+  // Tool results
+  for (const toolResult of result.toolResults ?? []) {
+    const tr = toolResult as any;
+    const resultData = tr.output;
 
-    for (const toolCall of result.toolCalls) {
-      const tc = toolCall as any;
+    if (resultData && typeof resultData === "object" && resultData.__task_complete__) {
+      logger.info(`Task completed: ${resultData.summary}`);
+      state.shouldContinue = false;
+      state.completionReason = "task_complete";
+      state.taskResult = resultData.result;
+      state.finalOutput = resultData.summary;
+      state.messages.push(...responseMessages);
+      state.messages.push({ role: "user", content: `Task marked as complete. Session ending.` });
+      await notifyMessages(rt, state);
+      return;
+    }
 
-      // Check for invalid tool calls
-      if (tc.invalid === true) {
-        const error = new Error(
-          tc.error?.message || "Invalid tool call format",
-        );
-        const errorInfo: ErrorInfo = {
-          error,
-          turn: state.turnCount,
-          phase: "tool_call",
-        };
-
-        logger.error(`Invalid tool call for ${tc.toolName}: ${error.message}`);
-
-        if (sessionConfig.callbacks?.onError) {
-          await sessionConfig.callbacks.onError(sessionId, errorInfo);
-        }
-        continue;
-      }
-
-      const args = tc.input;
-
-      // Notify tool call
-      const toolCallInfo: ToolCallInfo = {
-        toolName: tc.toolName,
-        args,
+    if (resultData && typeof resultData === "object" && resultData.__suspend__) {
+      logger.info(`Session suspended: ${resultData.reason}`);
+      state.shouldContinue = false;
+      state.completionReason = "suspended";
+      state.suspendInfo = {
+        reason: resultData.reason,
+        data: resultData.data,
         turn: state.turnCount,
       };
-
-      logger.trace(`Tool call: ${tc.toolName}`, args);
-
-      if (sessionConfig.callbacks?.onToolCall) {
-        await sessionConfig.callbacks.onToolCall(sessionId, toolCallInfo);
-      }
+      state.messages.push(...responseMessages);
+      await notifyMessages(rt, state);
+      await callbacks?.onSuspend?.(sessionId, state.suspendInfo);
+      return;
     }
 
-    // Execute tool results (they're already available from generateText)
-    if (result.toolResults && result.toolResults.length > 0) {
-      for (const toolResult of result.toolResults) {
-        const tr = toolResult as any;
-        const resultData = tr.output;
-
-        // Check for task completion
-        if (
-          resultData &&
-          typeof resultData === "object" &&
-          resultData.__task_complete__
-        ) {
-          logger.info(`Task completed: ${resultData.summary}`);
-          state.shouldContinue = false;
-          state.completionReason = "task_complete";
-          state.taskResult = resultData.result;
-          state.finalOutput = resultData.summary;
-
-          // Add SDK's response messages (includes tool calls and results)
-          state.messages.push(...result.response.messages);
-
-          // Add completion message
-          state.messages.push({
-            role: "user",
-            content: `Task marked as complete. Session ending.`,
-          });
-
-          return;
-        }
-
-        // Check for suspension
-        if (
-          resultData &&
-          typeof resultData === "object" &&
-          resultData.__suspend__
-        ) {
-          logger.info(`Session suspended: ${resultData.reason}`);
-          state.shouldContinue = false;
-          state.completionReason = "suspended";
-
-          // Store suspension info
-          state.suspendInfo = {
-            reason: resultData.reason,
-            data: resultData.data,
-            turn: state.turnCount,
-          };
-
-          // Add SDK's response messages (includes tool calls and results)
-          state.messages.push(...result.response.messages);
-
-          // Notify suspension callback
-          if (sessionConfig.callbacks?.onSuspend) {
-            await sessionConfig.callbacks.onSuspend(
-              sessionId,
-              state.suspendInfo,
-            );
-          }
-
-          return;
-        }
-
-        // Notify tool result
-        const toolResultInfo: ToolResultInfo = {
-          toolName: tr.toolName,
-          result: resultData,
-          turn: state.turnCount,
-        };
-
-        logger.trace(`Tool result: ${tr.toolName}`, resultData);
-
-        if (sessionConfig.callbacks?.onToolResult) {
-          await sessionConfig.callbacks.onToolResult(sessionId, toolResultInfo);
-        }
-      }
-    }
-
-    // Add SDK's response messages (includes assistant message with tool calls and tool result messages)
-    // This is the proper format that includes tool call IDs and can be fed back to the LLM
-    state.messages.push(...result.response.messages);
-  } else {
-    // No tool calls - agent produced final response without completing task
-    // Add SDK's response message (assistant message with text)
-    state.messages.push(...result.response.messages);
-
-    // Don't end the session - agent might be thinking or waiting
-    // The idle check will nudge them if needed
+    const info: ToolResultInfo = {
+      toolName: tr.toolName,
+      result: resultData,
+      turn: state.turnCount,
+    };
+    logger.trace(`Tool result: ${tr.toolName}`, resultData);
+    await callbacks?.onToolResult?.(sessionId, info);
   }
 
-  // Notify message history update
-  if (sessionConfig.callbacks?.onMessagesUpdate) {
-    await sessionConfig.callbacks.onMessagesUpdate(sessionId, state.messages);
-  }
-
-  // Check for token limit and trigger summarization
-  if (sessionConfig.tokenLimit) {
-    const estimatedTokens = estimateTokenCount(state.messages);
-    if (estimatedTokens > sessionConfig.tokenLimit) {
-      logger.info(
-        `Token limit approaching (${estimatedTokens}/${sessionConfig.tokenLimit}), triggering summarization`,
-      );
-      try {
-        const originalCount = state.messages.length;
-
-        // Let caller modify messages before summarization (optional)
-        let messagesToSummarize = state.messages;
-        if (sessionConfig.callbacks?.onBeforeSummarize) {
-          messagesToSummarize = await sessionConfig.callbacks.onBeforeSummarize(
-            sessionId,
-            state.messages,
-          );
-          logger.trace(
-            `onBeforeSummarize: ${state.messages.length} → ${messagesToSummarize.length} messages`,
-          );
-        }
-
-        // Call LLM to do the summarization
-        const summary = await summarizeMessages(
-          modelConfig,
-          messagesToSummarize,
-        );
-
-        // Build new message array with summary
-        let summarizedMessages: Message[] = [
-          {
-            role: "user",
-            content: "Previous conversation summary:",
-          },
-          {
-            role: "assistant",
-            content: summary,
-          },
-        ];
-
-        // Let caller modify messages after summarization (optional)
-        if (sessionConfig.callbacks?.onAfterSummarize) {
-          summarizedMessages = await sessionConfig.callbacks.onAfterSummarize(
-            sessionId,
-            summarizedMessages,
-          );
-          logger.trace(
-            `onAfterSummarize: 2 → ${summarizedMessages.length} messages`,
-          );
-        }
-
-        state.messages = summarizedMessages;
-
-        logger.info(
-          `Messages summarized: ${originalCount} → ${state.messages.length}`,
-        );
-
-        // Notify message history update
-        if (sessionConfig.callbacks?.onMessagesUpdate) {
-          await sessionConfig.callbacks.onMessagesUpdate(
-            sessionId,
-            state.messages,
-          );
-        }
-      } catch (error: any) {
-        logger.error(`Summarization failed: ${error.message}`);
-      }
-    }
-  }
-}
-
-/**
- * Check if the agent seems idle (last message was from assistant, no tool calls)
- */
-function isAgentIdle(state: SessionState): boolean {
-  if (state.messages.length === 0) return false;
-
-  const lastMessage = state.messages[state.messages.length - 1];
-  return lastMessage.role === "assistant";
+  // Assistant message (text and/or tool calls) + tool result messages
+  state.messages.push(...responseMessages);
+  await notifyMessages(rt, state);
 }
 
 /**
@@ -436,176 +426,172 @@ export function runAgentSession(
   sessionConfig: AgentSessionConfig,
 ): AgentSession {
   const logger = sessionConfig.logger || defaultLogger;
-  const maxTurns = sessionConfig.maxTurns || 50;
+  const maxTurns = sessionConfig.maxTurns || DEFAULT_MAX_TURNS;
   const sessionId = sessionConfig.sessionId || randomUUID();
-  let stopRequested = false;
-  let stopResolver: ((value: void | PromiseLike<void>) => void) | undefined;
 
-  // Determine initial messages
+  // Session-owned cancellation, optionally linked to a caller-supplied signal
+  const controller = new AbortController();
+  const external = sessionConfig.abortSignal;
+  const onExternalAbort = () =>
+    controller.abort(new SessionStoppedError("Session aborted by caller"));
+  if (external) {
+    if (external.aborted) onExternalAbort();
+    else external.addEventListener("abort", onExternalAbort, { once: true });
+  }
+
   const initialMessages = sessionConfig.messages || [];
   let derivedInitialMessage: string;
-
   if (initialMessages.length > 0) {
-    // Resuming from previous messages
     derivedInitialMessage = `Resumed from ${initialMessages.length} previous messages`;
-    logger.info(
-      `Resuming session ${sessionId} from ${initialMessages.length} messages`,
-    );
+    logger.info(`Resuming session ${sessionId} from ${initialMessages.length} messages`);
   } else {
-    // New session
     derivedInitialMessage =
       sessionConfig.initialMessage || "Begin working on your assigned task.";
     logger.info(`Starting new session: ${sessionId}`);
   }
-
   logger.info(`  Max turns: ${maxTurns}`);
 
-  // Initialize session state
+  const priorTurns =
+    sessionConfig.turnCount ?? initialMessages.filter((m) => m.role === "assistant").length;
+
   const state: SessionState = {
     messages: initialMessages.length > 0 ? [...initialMessages] : [],
-    turnCount: Math.floor(initialMessages.length / 2), // Rough estimate of turns from messages
+    turnCount: priorTurns,
+    turnsThisRun: 0,
     finalOutput: "",
     shouldContinue: true,
     completionReason: "max_turns",
+    usage: emptyUsage(),
   };
 
-  // If no initial messages, add the initial user message
   if (initialMessages.length === 0) {
-    state.messages.push({
-      role: "user",
-      content: derivedInitialMessage,
-    });
-  } else if (initialMessages[initialMessages.length - 1].role === "assistant") {
-    // If resuming and last message was assistant, add continuation prompt
-    state.messages.push({
-      role: "user",
-      content: "Please continue.",
-    });
+    state.messages.push({ role: "user", content: derivedInitialMessage });
+  } else {
+    ensureEndsWithUserTurn(state);
   }
 
-  // Create the promise that executes the session
-  const promise = (async (): Promise<AgentSessionResult> => {
-    // Notify initial messages
-    if (sessionConfig.callbacks?.onMessagesUpdate) {
-      await sessionConfig.callbacks.onMessagesUpdate(sessionId, state.messages);
-    }
+  const settings = sanitizeSettings(
+    modelConfig.languageModelSettings,
+    logger,
+    "languageModelSettings",
+  );
+  const summaryBase = modelConfig.summaryLanguageModel ?? modelConfig.languageModel;
+  const summarySettings = modelConfig.summaryLanguageModel
+    ? sanitizeSettings(
+        modelConfig.summaryLanguageModelSettings,
+        logger,
+        "summaryLanguageModelSettings",
+      )
+    : settings;
 
-    let idleTurns = 0;
-    const maxIdleTurns = 2; // Nudge after 2 turns of idle behavior
+  const rt: SessionRuntime = {
+    sessionId,
+    config: sessionConfig,
+    logger,
+    signal: controller.signal,
+    model: withRequestTimeout(modelConfig.languageModel, sessionConfig.llmTimeout),
+    settings,
+    summaryModel: withRequestTimeout(summaryBase, sessionConfig.llmTimeout),
+    summarySettings,
+    systemPrompt: sessionConfig.systemPrompt || DEFAULT_SYSTEM_PROMPT,
+    tools: buildTools(sessionConfig.tools || {}, sessionConfig.toolTimeout),
+    retry: {
+      maxRetries: sessionConfig.llmMaxRetries ?? DEFAULT_LLM_MAX_RETRIES,
+      baseDelayMs: sessionConfig.llmRetryBaseDelayMs ?? DEFAULT_RETRY_BASE_DELAY_MS,
+      maxDelayMs: sessionConfig.llmRetryMaxDelayMs ?? DEFAULT_RETRY_MAX_DELAY_MS,
+    },
+    keepRecentTurns: sessionConfig.keepRecentTurns ?? DEFAULT_KEEP_RECENT_TURNS,
+    inbox: [],
+  };
+
+  let done = false;
+
+  const buildResult = (): AgentSessionResult => ({
+    sessionId,
+    finalOutput: state.finalOutput,
+    totalTurns: state.turnCount,
+    turnsThisRun: state.turnsThisRun,
+    completionReason: state.completionReason,
+    messages: state.messages,
+    taskResult: state.taskResult,
+    suspendInfo: state.suspendInfo,
+    usage: { ...state.usage },
+    undeliveredMessages: rt.inbox.splice(0),
+    ...(state.error ? { error: state.error } : {}),
+  });
+
+  const promise = (async (): Promise<AgentSessionResult> => {
+    const idle = { turns: 0 };
+    const turnBudgetLeft = () =>
+      state.turnsThisRun < maxTurns &&
+      (sessionConfig.maxTotalTurns == null || state.turnCount < sessionConfig.maxTotalTurns);
 
     try {
-      while (
-        state.shouldContinue &&
-        state.turnCount < maxTurns &&
-        !stopRequested
-      ) {
-        // Check for idle behavior before turn
-        if (state.turnCount > 0 && isAgentIdle(state)) {
-          idleTurns++;
-          if (idleTurns >= maxIdleTurns) {
-            logger.info(`Agent idle for ${idleTurns} turns, sending reminder`);
-            state.messages.push({
-              role: "user",
-              content: createReminderMessage(),
-            });
-            idleTurns = 0; // Reset counter after nudge
+      await notifyMessages(rt, state);
 
-            if (sessionConfig.callbacks?.onMessagesUpdate) {
-              await sessionConfig.callbacks.onMessagesUpdate(
-                sessionId,
-                state.messages,
-              );
-            }
-          }
+      while (state.shouldContinue && !rt.signal.aborted && turnBudgetLeft()) {
+        await runTurn(rt, state, idle);
+      }
+
+      if (state.shouldContinue) {
+        if (rt.signal.aborted) {
+          state.completionReason = "stopped";
+          logger.info("Session stopped by request");
         } else {
-          idleTurns = 0; // Reset if agent is active
-        }
-
-        await runTurn(modelConfig, sessionConfig, state, logger, sessionId);
-      }
-
-      // Check if we hit max turns
-      if (state.turnCount >= maxTurns && state.shouldContinue) {
-        logger.info(`Max turns (${maxTurns}) reached - ending session`);
-        state.completionReason = "max_turns";
-        state.finalOutput += "\n\n(Session ended - max turns reached)";
-      }
-
-      // Notify completion
-      // Check if stopped
-      if (stopRequested) {
-        state.completionReason = "max_turns"; // Use max_turns as the reason for stop
-        logger.info("Session stopped by user request");
-        if (stopResolver) {
-          stopResolver();
+          state.completionReason = "max_turns";
+          logger.info(
+            `Max turns reached (${state.turnsThisRun} this run, ${state.turnCount} total) - ending session`,
+          );
+          state.finalOutput += "\n\n(Session ended - max turns reached)";
         }
       }
+    } catch (error: any) {
+      if (error instanceof SessionStoppedError || rt.signal.aborted) {
+        if (state.shouldContinue) state.completionReason = "stopped";
+      } else {
+        // Unexpected error (e.g. a callback threw)
+        logger.error(`Session error: ${error?.message}`);
+        endWithError(state, error);
+        try {
+          await reportError(rt, { error: state.error!, turn: state.turnCount, phase: "session" });
+        } catch (cbError: any) {
+          logger.error(`onError callback failed: ${cbError?.message}`);
+        }
+      }
+    }
 
-      // Notify session complete
+    if (state.completionReason === "error" && !state.finalOutput) {
+      state.finalOutput = "(no output)";
+    }
+
+    const result = buildResult();
+    try {
       if (sessionConfig.callbacks?.onComplete) {
         const completeInfo: SessionCompleteInfo = {
-          finalOutput: state.finalOutput,
-          totalTurns: state.turnCount,
-          completionReason: state.completionReason,
-          taskResult: state.taskResult,
-          suspendInfo: state.suspendInfo,
+          finalOutput: result.finalOutput,
+          totalTurns: result.totalTurns,
+          completionReason: result.completionReason,
+          taskResult: result.taskResult,
+          suspendInfo: result.suspendInfo,
+          usage: result.usage,
+          ...(result.error ? { error: result.error } : {}),
         };
         await sessionConfig.callbacks.onComplete(sessionId, completeInfo);
       }
-
-      return {
-        sessionId,
-        finalOutput: state.finalOutput,
-        totalTurns: state.turnCount,
-        completionReason: state.completionReason,
-        messages: state.messages,
-        taskResult: state.taskResult,
-        suspendInfo: state.suspendInfo,
-      };
-    } catch (error: any) {
-      logger.error(`Session error: ${error.message}`);
-
-      // Notify error
-      const errorInfo: ErrorInfo = {
-        error,
-        turn: state.turnCount,
-        phase: "llm",
-      };
-
-      if (sessionConfig.callbacks?.onError) {
-        await sessionConfig.callbacks.onError(sessionId, errorInfo);
-      }
-
-      state.completionReason = "error";
-
-      // Notify completion with error
-      const completeInfo: SessionCompleteInfo = {
-        finalOutput: state.finalOutput,
-        totalTurns: state.turnCount,
-        completionReason: "error",
-        taskResult: state.taskResult,
-        suspendInfo: state.suspendInfo,
-      };
-
-      if (sessionConfig.callbacks?.onComplete) {
-        await sessionConfig.callbacks.onComplete(sessionId, completeInfo);
-      }
-
-      return {
-        sessionId,
-        finalOutput: state.finalOutput || "(no output)",
-        totalTurns: state.turnCount,
-        completionReason: "error",
-        messages: state.messages,
-        taskResult: state.taskResult,
-        suspendInfo: state.suspendInfo,
-        error,
-      };
+    } catch (cbError: any) {
+      logger.error(`onComplete callback failed: ${cbError?.message}`);
+    } finally {
+      done = true;
+      external?.removeEventListener("abort", onExternalAbort);
     }
+    return result;
   })();
 
-  // Return session object with sessionId and promise
-  // Make it thenable so it can be awaited directly
+  const settled = promise.then(
+    () => undefined,
+    () => undefined,
+  );
+
   return {
     sessionId,
     initialMessage: derivedInitialMessage,
@@ -615,11 +601,20 @@ export function runAgentSession(
       onrejected?: (reason: any) => T | Promise<T>,
     ) => promise.then(onfulfilled, onrejected),
     stop: (): Promise<void> => {
-      logger.info(`Stop requested for session ${sessionId}`);
-      stopRequested = true;
-      return new Promise<void>((resolve) => {
-        stopResolver = resolve;
-      });
+      if (done) return Promise.resolve();
+      if (!controller.signal.aborted) {
+        logger.info(`Stop requested for session ${sessionId}`);
+        controller.abort(new SessionStoppedError());
+      }
+      return settled;
+    },
+    inject: (message: string | Message): boolean => {
+      if (done) return false;
+      rt.inbox.push(typeof message === "string" ? { role: "user", content: message } : message);
+      return true;
+    },
+    get done() {
+      return done;
     },
   };
 }

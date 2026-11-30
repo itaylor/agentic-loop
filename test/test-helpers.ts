@@ -1,6 +1,9 @@
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { createOpenAI } from "@ai-sdk/openai";
+import { ollama } from "ai-sdk-ollama";
+import type { ModelConfig } from "../src/types.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const TEST_OUTPUT_DIR = path.join(__dirname, "test-output");
@@ -45,4 +48,49 @@ export function createTestFileLogger(testName: string) {
   }
 
   return { logger, log, logFile };
+}
+
+// ---------------------------------------------------------------------------
+// Live-LLM model selection (env-configurable)
+//
+//   AI_BASE_URL + AI_MODEL [+ AI_API_KEY]  -> any OpenAI-compatible server
+//        e.g. AI_BASE_URL=http://127.0.0.1:8080/v1 AI_MODEL=qwen3.8-27b npm test
+//   AI_REASONING_EFFORT (with AI_BASE_URL)  -> sent as `reasoning_effort`
+//        default "low" to keep thinking models (e.g. qwen) fast in tests;
+//        e.g. "none", "medium", "xhigh", or "default" to send nothing
+//   OPENAI_API_KEY                         -> OpenAI gpt-4.1-nano (CI)
+//   otherwise                              -> local Ollama gpt-oss:20b-128k
+// ---------------------------------------------------------------------------
+
+export function getTestModelConfig(): ModelConfig & { label: string } {
+  const baseURL = process.env.AI_BASE_URL;
+  if (baseURL) {
+    const modelId = process.env.AI_MODEL;
+    if (!modelId) throw new Error("AI_MODEL must be set when AI_BASE_URL is set");
+    const provider = createOpenAI({
+      baseURL,
+      apiKey: process.env.AI_API_KEY || "not-needed",
+      name: "openai-compatible",
+    });
+    const effort = process.env.AI_REASONING_EFFORT ?? "low";
+    return {
+      label: `${modelId} @ ${baseURL} (reasoning_effort=${effort})`,
+      languageModel: provider.chat(modelId),
+      ...(effort !== "default" && {
+        languageModelSettings: {
+          providerOptions: { openai: { reasoningEffort: effort } },
+        },
+      }),
+    };
+  }
+  if (process.env.OPENAI_API_KEY) {
+    return {
+      label: "openai gpt-4.1-nano",
+      languageModel: createOpenAI({ apiKey: process.env.OPENAI_API_KEY })("gpt-4.1-nano"),
+      languageModelSettings: {
+        providerOptions: { openai: { reasoningEffort: "minimal" } },
+      },
+    };
+  }
+  return { label: "ollama gpt-oss:20b-128k", languageModel: ollama("gpt-oss:20b-128k") };
 }
