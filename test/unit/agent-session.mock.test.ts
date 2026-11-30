@@ -1,6 +1,8 @@
 // Deterministic tests for agent-session using AI SDK v7 mock models (no network).
 
 import { describe, it } from "node:test";
+import { execFileSync } from "node:child_process";
+import { fileURLToPath } from "node:url";
 import assert from "node:assert";
 import { MockLanguageModelV4 } from "ai/test";
 import { APICallError } from "ai";
@@ -857,6 +859,17 @@ describe("agent-session (mock model)", () => {
       assert.strictEqual(toolErrors.length, 2);
       assert.ok(toolErrors.every((e) => e.error instanceof ToolTimeoutError));
       assert.match(promptText(model.doGenerateCalls[1]), /timed out after 50ms/);
+    });
+
+    // Regression: the timeout timer must keep the process alive. In-process tests can't catch
+    // this (other tests hold the event loop open), so run a fixture in a fresh child process.
+    it("timeout timers keep the process alive when nothing else does", () => {
+      const fixture = fileURLToPath(new URL("../fixtures/hung-tool-timeout.ts", import.meta.url));
+      const out = execFileSync(process.execPath, ["--import", "tsx", fixture], {
+        encoding: "utf8",
+        timeout: 30_000,
+      });
+      assert.match(out, /RESULT:task_complete/);
     });
   });
 

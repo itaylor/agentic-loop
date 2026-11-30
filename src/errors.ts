@@ -207,8 +207,10 @@ export function timeoutSignal(
     return { signal: parent ?? new AbortController().signal, dispose: () => {} };
   }
   const controller = new AbortController();
+  // Deliberately NOT unref'd: this timer may be the only thing keeping the event loop
+  // alive (e.g. a hung tool with no open handles). If unref'd, Node exits with the
+  // session promise still pending instead of firing the timeout. dispose() clears it.
   const timer = setTimeout(() => controller.abort(timeoutReason()), timeoutMs);
-  timer.unref?.();
   const signal = parent ? AbortSignal.any([parent, controller.signal]) : controller.signal;
   return { signal, dispose: () => clearTimeout(timer) };
 }
